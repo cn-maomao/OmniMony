@@ -1,0 +1,30 @@
+{
+  "name": "omnimony",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OmniMony — Cross-platform Multi-OS Mobile Virtualization & Runtime Studio (Android, Windows, Linux, Docker Web) evolved from Droidmony",
+  "license": "AGPL-3.0-or-later",
+  "workspaces": [
+    "server",
+    "web",
+    "desktop"
+  ],
+  "scripts": {
+    "dev:server": "npm --workspace=@omnimony/server run dev",
+    "dev:web": "npm --workspace=@omnimony/web run dev",
+    "build:server": "npm --workspace=@omnimony/server run build",
+    "build:web": "npm --workspace=@omnimony/web run build",
+    "build:desktop": "npm --workspace=@omnimony/desktop run build",
+    "build": "npm run build:server && npm run build:web && npm run build:desktop",
+    "start": "npm --workspace=@omnimony/server run start",
+    "test:server": "npm --workspace=@omnimony/server run test",
+    "test": "npm run test:server",
+    "desktop:dev": "npm --workspace=@omnimony/desktop run start",
+    "desktop:dist:win": "npm --workspace=@omnimony/desktop run dist:win",
+    "desktop:dist:linux": "npm --workspace=@omnimony/desktop run dist:linux",
+    "typecheck": "npm --workspace=@omnimony/server run typecheck && npm --workspace=@omnimony/web run typecheck && npm --workspace=@omnimony/desktop run typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

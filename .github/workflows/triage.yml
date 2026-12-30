@@ -1,0 +1,53 @@
+# Labels a pull request by the folders it changes, and closes reports whose question stayed without an answer
+name: Triage
+on:
+  pull_request_target: # only reads which files changed; nothing of the pull request is checked out or run
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "17 3 * * *"
+permissions: {}
+jobs:
+  areas:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          sync-labels: true
+  answered:
+    if: github.event_name == 'issue_comment' && github.event.issue.user.login == github.event.comment.user.login && contains(github.event.issue.labels.*.name, 'needs info')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.issue.number }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$N/labels/needs%20info" --silent && gh api "repos/$GITHUB_REPOSITORY/issues/$N/labels" -f "labels[]=needs triage" --silent
+  unanswered:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          only-labels: needs info
+          stale-issue-label: no answer
+          stale-pr-label: no answer
+          days-before-stale: 21
+          days-before-close: 7
+          stale-issue-message: "The question above has had no answer for three weeks. Without one this is closed in a week; a comment is enough to keep it open.\n\n上の質問に3週間回答がありません。このまま回答がなければ1週間後に閉じます。コメントすれば、開いたままになります。\n\n上面的问题已经三周没有回复。如果仍无回复，将在一周后关闭。只要发表评论，就会保持打开。"
+          stale-pr-message: "The question above has had no answer for three weeks. Without one this is closed in a week; a comment is enough to keep it open.\n\n上の質問に3週間回答がありません。このまま回答がなければ1週間後に閉じます。コメントすれば、開いたままになります。\n\n上面的问题已经三周没有回复。如果仍无回复，将在一周后关闭。只要发表评论，就会保持打开。"
+          close-issue-message: "Closed without an answer. It can be opened again with the missing information.\n\n回答がなかったため閉じます。不足している情報があれば、再開できます。\n\n因没有回复而关闭。补充所需信息后，可以重新打开。"
+          close-pr-message: "Closed without an answer. It can be opened again at any time.\n\n回答がなかったため閉じます。いつでも再開できます。\n\n因没有回复而关闭。随时可以重新打开。"

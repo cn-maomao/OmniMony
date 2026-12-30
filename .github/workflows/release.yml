@@ -1,0 +1,90 @@
+# A tag v1.2.3 becomes a release with a signed APK, if everything in tools/release.sh is fulfilled and the owner approves it on GitHub before it is signed (docs/releasing.md). Started by hand it only builds. The key is seen by the job that signs and by nothing that is built or downloaded
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: # one release at a time, and none is broken off
+  group: release-${{ github.ref_type }}
+  cancel-in-progress: false
+jobs:
+  version:
+    name: May it be released?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # who has to approve
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # main and the tags of the earlier releases
+      - name: The conditions
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          WHO: ${{ github.triggering_actor }}
+        run: sh tools/release.sh "$GITHUB_REF_NAME"
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      cache: "no"
+  release:
+    name: Sign and publish
+    needs: build
+    if: github.ref_type == 'tag'
+    environment: release # waits here for the owner's approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Is the key there? # it belongs to the environment, so no other job can look
+        env:
+          KEY: ${{ secrets.DROIDMONY_KEY != '' }}
+          PASS: ${{ secrets.DROIDMONY_KEY_PASS != '' }}
+        run: |
+          [ "$KEY $PASS" = "true true" ] || { echo "::error::the environment release has no DROIDMONY_KEY and DROIDMONY_KEY_PASS: sh tools/secrets.sh, then run this job again"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/droidmony.apk
+          key: release-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Is it the one that was built?
+        env:
+          WANT: ${{ needs.build.outputs.sha256 }}
+        run: echo "$WANT  build/droidmony.apk" | sha256sum -c
+      - name: Is there a draft with its text?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tools/draft.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" || { echo "::error::write the draft first (docs/releasing.md), then run this job again"; exit 1; }
+      - name: Sign
+        env:
+          KEY: ${{ secrets.DROIDMONY_KEY }}
+          PASS: ${{ secrets.DROIDMONY_KEY_PASS }}
+        run: |
+          umask 077; K=$RUNNER_TEMP/key.jks; trap 'rm -f "$K"' EXIT; printf %s "$KEY" | base64 -d > "$K"
+          mkdir out; sh tools/sign.sh build/droidmony.apk "out/droidmony-${GITHUB_REF_NAME#v}.apk" "$K"
+          cd out; sha256sum ./*.apk | sed 's|\./||' > SHA256SUMS; chmod 644 ./*; cat SHA256SUMS
+      - name: Where it was built, for everybody to check
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.apk
+      - name: The release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: | # the draft gets the files first, so nobody sees it without them
+          gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Droidmony ${GITHUB_REF_NAME#v}" --draft=false --latest

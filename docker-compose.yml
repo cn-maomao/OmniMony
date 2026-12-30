@@ -1,0 +1,24 @@
+services:
+  omnimony:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Set INSTALL_QEMU=1 to bundle qemu-system-aarch64 & qemu-system-x86_64 inside the container
+        INSTALL_QEMU: ${OMNIMONY_INSTALL_QEMU:-0}
+    image: omnimony-studio:latest
+    container_name: omnimony-studio
+    restart: unless-stopped
+    ports:
+      - "${OMNIMONY_PORT:-8787}:8787"
+    environment:
+      OMNIMONY_HOST: "0.0.0.0"
+      OMNIMONY_PORT: "8787"
+      OMNIMONY_DATA_DIR: "/data"
+      OMNIMONY_DOCKER: "1"
+    volumes:
+      - omnimony-data:/data
+      - ./firmware:/firmware:ro
+
+volumes:
+  omnimony-data:

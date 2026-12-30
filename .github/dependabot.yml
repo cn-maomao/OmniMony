@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/parts"]
+    schedule: { interval: monthly }
+    groups: { actions: { patterns: ["*"] } }
+    labels: [dependencies]
+  - package-ecosystem: gradle
+    directory: /
+    schedule: { interval: monthly }
+    groups: { libraries: { patterns: ["*"] } }
+    labels: [dependencies]
+  - package-ecosystem: pip
+    directory: /drivers/mesa
+    schedule: { interval: monthly }
+    groups: { mesa-tools: { patterns: ["*"] } }
+    labels: [dependencies]
+  - package-ecosystem: docker
+    directory: /chip
+    schedule: { interval: monthly }
+    labels: [dependencies]

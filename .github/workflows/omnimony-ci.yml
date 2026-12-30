@@ -1,0 +1,51 @@
+name: OmniMony Multi-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  control-plane-and-web:
+    name: Server Tests, Web Studio & Desktop Typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install workspace dependencies
+        run: npm install --workspace=@omnimony/server --workspace=@omnimony/web --no-audit --no-fund
+      - name: Typecheck & build server + web
+        run: |
+          npm run build:server
+          npm run build:web
+      - name: Run server unit & integration tests
+        run: npm run test:server
+
+  docker-build:
+    name: Docker Web Image Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Docker image
+        run: docker build -t omnimony-studio:ci .
+      - name: Smoke test containerized Web UI & Health API
+        run: |
+          docker run -d --name omnimony-ci -p 8787:8787 omnimony-studio:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8787/api/health; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/api/catalog | grep -q "apple-iphone-fold"
+          docker rm -f omnimony-ci

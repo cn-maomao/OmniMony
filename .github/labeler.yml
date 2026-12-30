@@ -1,0 +1,6 @@
+"area: app": [{ changed-files: [{ any-glob-to-any-file: ["app/**", "shared/**"] }] }]
+"area: runtime": [{ changed-files: [{ any-glob-to-any-file: ["runtime/**"] }] }]
+"area: drivers": [{ changed-files: [{ any-glob-to-any-file: ["drivers/**", "native/**", "protocol/**", "overlay/**"] }] }]
+"area: security chip": [{ changed-files: [{ any-glob-to-any-file: ["chip/**", "shared/src/jvmMain/kotlin/Chip.kt", "shared/src/jvmMain/kotlin/Signer.kt"] }] }]
+"area: build": [{ changed-files: [{ any-glob-to-any-file: ["build.sh", "tools/**", ".github/**", "gradle/**", "*.kts"] }] }]
+documentation: [{ changed-files: [{ any-glob-to-any-file: ["docs/**", "*.md"] }] }]

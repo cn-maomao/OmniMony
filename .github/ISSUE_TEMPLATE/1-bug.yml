@@ -1,0 +1,82 @@
+name: Something does not work / 不具合 / 问题
+description: A fault in Droidmony, or in HarmonyOS running in it. / DroidmonyやHarmonyOSが正しく動かない / Droidmony或HarmonyOS工作不正常
+labels: [bug, needs triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English, Japanese or Chinese. One fault per issue, please. / 日本語でも英語でも書けます。1つのissueには、不具合を1つだけ書いてください。 / 可以使用中文。每个issue只写一个问题。
+  - type: checkboxes
+    id: before
+    attributes:
+      label: Before you send it / 送る前に / 提交之前
+      options:
+        - label: I looked for the same fault in the [list of what is not supported yet](https://github.com/NarYuki/Droidmony#not-supported-yet) and in the [issues](https://github.com/NarYuki/Droidmony/issues?q=is%3Aissue). / [未対応の機能](https://github.com/NarYuki/Droidmony/blob/main/README.ja.md#未対応これから)と[ほかのissue](https://github.com/NarYuki/Droidmony/issues?q=is%3Aissue)に、同じ不具合がないことを確認しました。 / 我已确认[尚未支持的功能](https://github.com/NarYuki/Droidmony/blob/main/README.zh.md#尚未支持)和其他issue中没有相同的问题。
+          required: true
+        - label: It happens with the newest Droidmony. / 最新のDroidmonyで起きることを確認しました。 / 我已确认在最新版Droidmony中会出现。
+          required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where / 起きる場面 / 出现在哪里
+      options:
+        - Making or upgrading a container / コンテナの作成・更新 / 创建和更新容器
+        - Start, sleep, power off / 起動・スリープ・電源オフ / 启动、休眠、关机
+        - Screen, flicker, speed / 表示・ちらつき・速度 / 显示、闪烁、速度
+        - Sound, microphone, camera / 音・マイク・カメラ / 声音、麦克风、相机
+        - Network, SIM, battery, time / 通信・SIM・電池・時刻 / 网络、SIM卡、电池、时间
+        - Touch, keyboard, menu / タッチ・キーボード・メニュー / 触摸、键盘、菜单
+        - Apps, HAP packages, HUAWEI ID / アプリ・HAP・HUAWEI ID / 应用、HAP、HUAWEI ID
+        - Droidmony's own pages / Droidmonyの画面 / Droidmony的界面
+        - Something else / その他 / 其他
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens / 何が起きるか / 发生了什么
+      description: And what you expected instead. / 本来どうなるはずだったかも書いてください。 / 也请写明本来应该是怎样的。
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen / 再現手順 / 重现步骤
+      value: "1. \n2. \n3. "
+    validations: { required: true }
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often / 起きる頻度 / 出现频率
+      options: [Always / 毎回 / 每次, Now and then / ときどき / 有时, Only once so far / 1回だけ / 只有一次]
+    validations: { required: true }
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and chip / スマホの機種とSoC / 手机型号和芯片
+      placeholder: Galaxy S26, Snapdragon 8 Elite Gen 5
+    validations: { required: true }
+  - type: input
+    id: android
+    attributes:
+      label: Android and its version / Androidのバージョン / Android版本
+      placeholder: Android 17 (One UI 9)
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Droidmony's version / Droidmonyのバージョン / Droidmony版本
+      placeholder: 0.1.0
+    validations: { required: true }
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware in the container / コンテナのファームウェア / 容器的固件
+      placeholder: Pura 70 Pro+ 7.0.0.107
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, pictures / ログと画像 / 日志和图片
+      description: |
+        In Droidmony: the container › Logs › ⋮ › Save all logs. Drop the zip here. It may contain the name of your network, the container's serial number or names of your files: look through it first.
+        Droidmonyで、コンテナ › ログ › ⋮ ›「すべてのログを保存」を選び、できたzipをここに貼り付けてください。ネットワーク名、コンテナのシリアル番号、ファイル名などが含まれる場合があります。送る前に中を確認してください。
+        在Droidmony中选择：容器 › 日志 › ⋮ ›“保存所有日志”，然后把生成的zip拖到这里。其中可能包含网络名称、容器的序列号或文件名，提交前请先检查内容。

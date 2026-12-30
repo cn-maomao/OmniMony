@@ -1,0 +1,12 @@
+# Optional override for Linux hosts with KVM hardware virtualization and/or USB ADB passthrough:
+#   docker compose -f docker-compose.yml -f docker-compose.kvm.yml up -d --build
+services:
+  omnimony:
+    build:
+      args:
+        INSTALL_QEMU: "1"
+    devices:
+      - /dev/kvm:/dev/kvm
+    privileged: false
+    group_add:
+      - kvm
