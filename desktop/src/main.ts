@@ -3,10 +3,17 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 let mainWindow: BrowserWindow | null = null;
 let serverProc: ChildProcess | null = null;
+
+// Avoid scoped package name "@omnimony/desktop" creating invalid/nested AppData paths
+app.setName('OmniMony Studio');
+if (!process.argv.some((a) => a.startsWith('--user-data-dir='))) {
+  app.setPath('userData', path.join(app.getPath('appData'), 'OmniMony Studio'));
+}
 
 function findFreePort(preferred = 8787): Promise<number> {
   return new Promise((resolve) => {
@@ -63,13 +70,35 @@ function resolveResourcePaths(): { serverEntry: string; webDist: string } {
   };
 }
 
+function resolveWritableDataDir(): string {
+  const candidates: Array<string | undefined> = [
+    process.env.OMNIMONY_DATA_DIR,
+    app.isPackaged ? path.join(app.getPath('userData'), 'data') : path.resolve(__dirname, '../..', 'data'),
+    path.join(path.dirname(process.execPath), 'data'),
+    path.join(app.getPath('userData'), 'data'),
+    path.join(os.tmpdir(), 'omnimony-data'),
+  ];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, '.omnimony-write-check');
+      fs.writeFileSync(probe, 'ok');
+      fs.unlinkSync(probe);
+      return dir;
+    } catch {
+      // Fallback if Controlled Folder Access or ACL blocks writing to this location
+    }
+  }
+  throw new Error('Could not find a writable data directory for OmniMony.');
+}
+
 async function startEmbeddedControlPlane(): Promise<string> {
   const externalUrl = process.env.OMNIMONY_DESKTOP_URL;
   if (externalUrl) return externalUrl;
 
   const port = await findFreePort(8787);
-  const dataDir = path.join(app.getPath('userData'), 'data');
-  fs.mkdirSync(dataDir, { recursive: true });
+  const dataDir = resolveWritableDataDir();
   const { serverEntry, webDist } = resolveResourcePaths();
 
   if (!fs.existsSync(serverEntry)) {
@@ -127,11 +156,13 @@ async function createMainWindow() {
     const url = await startEmbeddedControlPlane();
     buildMenu();
 
+    const smokeMs = Number(process.env.OMNIMONY_SMOKE_EXIT_MS || 0);
     mainWindow = new BrowserWindow({
       width: 1440,
       height: 900,
       minWidth: 1080,
       minHeight: 720,
+      show: smokeMs <= 0,
       title: 'OmniMony Studio — Multi-OS Mobile Runtime',
       backgroundColor: '#020617',
       webPreferences: {
@@ -143,6 +174,17 @@ async function createMainWindow() {
 
     await mainWindow.loadURL(url);
 
+    if (smokeMs > 0) {
+      const title = await mainWindow.webContents.executeJavaScript('document.title');
+      const rootLen = await mainWindow.webContents.executeJavaScript('document.getElementById("root")?.innerText?.length || 0');
+      const desktopBridge = await mainWindow.webContents.executeJavaScript('Boolean(window.omnimonyDesktop && window.omnimonyDesktop.platform)');
+      console.log(`[OmniMony Desktop Smoke] URL=${url} title="${title}" rootTextLen=${rootLen} desktopBridge=${desktopBridge}`);
+      setTimeout(() => {
+        mainWindow?.close();
+        app.quit();
+      }, smokeMs);
+    }
+
     mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
       shell.openExternal(target);
       return { action: 'deny' };
@@ -152,6 +194,11 @@ async function createMainWindow() {
       mainWindow = null;
     });
   } catch (err) {
+    if (Number(process.env.OMNIMONY_SMOKE_EXIT_MS || 0) > 0) {
+      console.error('[OmniMony Desktop Smoke] Startup Error:', err);
+      app.exit(1);
+      return;
+    }
     dialog.showErrorBox('OmniMony Startup Error', String(err));
     app.quit();
   }
