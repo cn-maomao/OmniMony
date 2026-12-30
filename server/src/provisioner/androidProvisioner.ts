@@ -211,6 +211,11 @@ export function createOrUpdateRealAvd(options: {
   return { avdIniPath, configIniPath, systemImageRelDir };
 }
 
+export function buildWindowsCmdLine(executable: string, args: string[]): string {
+  const quote = (a: string) => `"${String(a).replace(/"/g, '\\"')}"`;
+  return `"${[executable, ...args].map(quote).join(' ')}"`;
+}
+
 /** Run real `sdkmanager` to install Android Emulator and/or a real Android OS system image. */
 export function runSdkManagerInstall(options: {
   sdkmanagerPath: string;
@@ -220,24 +225,25 @@ export function runSdkManagerInstall(options: {
 }): Promise<{ ok: boolean; exitCode: number }> {
   return new Promise((resolve) => {
     const isWin = process.platform === 'win32';
+    const rawArgs = [`--sdk_root=${options.sdkRoot}`, ...options.packages];
     const cmd = isWin ? 'cmd.exe' : options.sdkmanagerPath;
+    // On Windows, cmd.exe splits unquoted semicolons (;) in package names like "system-images;android-35;..."
+    // Using /d /s /c with an outer-quoted command line and windowsVerbatimArguments preserves semicolons verbatim.
     const args = isWin
-      ? ['/c', options.sdkmanagerPath, `--sdk_root=${options.sdkRoot}`, ...options.packages]
-      : [`--sdk_root=${options.sdkRoot}`, ...options.packages];
+      ? ['/d', '/s', '/c', buildWindowsCmdLine(options.sdkmanagerPath, rawArgs)]
+      : rawArgs;
 
     const proc = spawn(cmd, args, {
       env: { ...process.env, ANDROID_SDK_ROOT: options.sdkRoot, ANDROID_HOME: options.sdkRoot },
       windowsHide: true,
+      windowsVerbatimArguments: isWin,
     });
-
-    // Auto-accept license prompts cleanly
-    if (proc.stdin) {
-      for (let i = 0; i < 12; i++) proc.stdin.write('y\n');
-      proc.stdin.end();
-    }
 
     const handleChunk = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
+      if (/accept\?\s*\(y\/n\)/i.test(text) && proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.write('y\n');
+      }
       for (const raw of text.split(/[\r\n]+/)) {
         const line = raw.trim();
         if (!line) continue;

@@ -173,6 +173,13 @@ export const HostDiagnosticsView: React.FC<Props> = ({
                     <div className="h-full bg-indigo-500 transition-all" style={{ width: `${j.progress}%` }} />
                   </div>
                   <div className="font-mono text-[10px] text-slate-400 truncate">{j.message}</div>
+                  {j.logs && j.logs.length > 0 && (
+                    <div className="max-h-28 overflow-y-auto rounded-lg bg-black/75 p-2 font-mono text-[10px] text-slate-300 space-y-0.5">
+                      {j.logs.slice(-15).map((line, idx) => (
+                        <div key={idx} className="break-all">{line}</div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

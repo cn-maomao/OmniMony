@@ -7,8 +7,18 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 import { createOmniMonyServer } from '../src/app.js';
 import { getProfileById } from '../src/catalog/systems.js';
-import { createOrUpdateRealAvd } from '../src/provisioner/androidProvisioner.js';
+import { buildWindowsCmdLine, createOrUpdateRealAvd } from '../src/provisioner/androidProvisioner.js';
 import { parseHarmonyUpdateBinParts, validateHuaweiFirmwareUrl } from '../src/provisioner/huaweiFirmware.js';
+
+test('Windows sdkmanager command line builder wraps semicolon-containing package IDs safely', () => {
+  const line = buildWindowsCmdLine('C:\\Android\\Sdk\\cmdline-tools\\latest\\bin\\sdkmanager.bat', [
+    '--sdk_root=C:\\Android\\Sdk',
+    'emulator',
+    'system-images;android-35;google_apis;x86_64',
+  ]);
+  assert.ok(line.startsWith('""C:\\Android\\Sdk'));
+  assert.ok(line.includes('"system-images;android-35;google_apis;x86_64""'));
+});
 
 test('Real Android Foldable AVD config.ini generator emits authentic hinge sensor & cover display hardware keys', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'omnimony-avd-'));

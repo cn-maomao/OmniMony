@@ -53,6 +53,8 @@ interface RunningHandle {
   proc?: ChildProcess;
   logcatProc?: ChildProcess;
   dockerContainerName?: string;
+  adbSerial?: string;
+  adbBin?: string;
 }
 
 export class RuntimeOrchestrator {
@@ -111,7 +113,9 @@ export class RuntimeOrchestrator {
       const args = [
         '-avd', avdName,
         '-port', String(port),
-        '-gpu', 'auto',
+        '-no-window',
+        '-gpu', 'swiftshader_indirect',
+        '-no-audio',
         '-no-boot-anim',
         '-no-snapshot-load',
       ];
@@ -446,7 +450,9 @@ export class RuntimeOrchestrator {
       const args = [
         '-avd', avdName,
         '-port', String(port),
-        '-gpu', 'auto',
+        '-no-window',
+        '-gpu', 'swiftshader_indirect',
+        '-no-audio',
         '-no-boot-anim',
         '-no-snapshot-load',
       ];
@@ -456,11 +462,10 @@ export class RuntimeOrchestrator {
 
       const proc = spawn(plan.executable, args, {
         env: { ...process.env, ...plan.env },
-        windowsHide: false,
+        windowsHide: true,
       });
-      this.handles.set(container.id, { proc });
-
       const serial = `emulator-${port}`;
+      this.handles.set(container.id, { proc, adbSerial: serial, adbBin });
       callbacks.onLog({ level: 'INFO', source: 'android-avd', tag: 'emulator', message: `Spawned PID ${proc.pid}: ${plan.executable} ${args.join(' ')}` });
 
       proc.stdout?.on('data', (chunk: Buffer) => {
@@ -731,8 +736,18 @@ export class RuntimeOrchestrator {
     if (h.logcatProc) {
       try { h.logcatProc.kill(); } catch {}
     }
+    if (h.adbSerial && h.adbSerial.startsWith('emulator-') && h.adbBin) {
+      execFile(h.adbBin, ['-s', h.adbSerial, 'emu', 'kill'], { windowsHide: true }, () => {});
+    }
     if (h.proc) {
-      try { h.proc.kill(); } catch {}
+      try {
+        if (process.platform === 'win32' && h.proc.pid) {
+          // Kill entire process tree on Windows so emulator.exe + child qemu-system-x86_64.exe exit cleanly
+          execFile('taskkill', ['/PID', String(h.proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
+        } else {
+          h.proc.kill();
+        }
+      } catch {}
     }
     if (h.dockerContainerName) {
       execFile(dockerBin, ['rm', '-f', h.dockerContainerName], { windowsHide: true }, () => {});
