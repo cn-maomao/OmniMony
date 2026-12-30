@@ -1,103 +1,144 @@
+import { spawn } from 'node:child_process';
 import cors from 'cors';
 import express, { type Express } from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import multer from 'multer';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { RuntimeOrchestrator } from './backends/orchestrator.js';
 import { getProfileById, OS_FAMILIES, resolveFoldGeometry, SYSTEM_PROFILES } from './catalog/systems.js';
 import { detectHostCapabilities } from './host/detector.js';
 import { inspectFirmwareBuffer } from './inspectors/firmwareInspector.js';
 import { inspectPackageBuffer } from './inspectors/packageInspector.js';
+import { runSdkManagerInstall } from './provisioner/androidProvisioner.js';
+import { downloadHuaweiFirmware, HUAWEI_HARMONYOS_OFFERS } from './provisioner/huaweiFirmware.js';
 import { ContainerStore } from './store/containerStore.js';
+import { captureAdbPngFrame, captureSimctlPngFrame, streamRealFrames } from './streaming/adbStream.js';
+import { attachVncWebSocketProxy } from './streaming/vncProxy.js';
 import type { HostCapabilities, InputEventPayload } from './types.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 128 * 1024 * 1024 },
+  limits: { fileSize: 256 * 1024 * 1024 },
 });
 
 export interface CreateAppOptions {
   dataDir: string;
   webDistDir?: string;
   seedDefaults?: boolean;
-  fastBoot?: boolean;
-  enableTelemetryTicker?: boolean;
 }
 
 export interface OmniMonyServerContext {
   app: Express;
   server: http.Server;
-  wss: WebSocketServer;
+  wssEvents: WebSocketServer;
+  wssVnc: WebSocketServer;
   store: ContainerStore;
   orchestrator: RuntimeOrchestrator;
   close: () => Promise<void>;
 }
 
 const createContainerSchema = z.object({
-  name: z.string().max(80).optional(),
+  name: z.string().max(100).optional(),
   profileId: z.string().min(1),
   backend: z
-    .enum(['sandbox', 'msh-native', 'qemu-kvm', 'qemu-whpx', 'linux-container', 'adb-bridge', 'darwin-bridge'])
+    .enum(['android-avd', 'qemu-system', 'docker-redroid', 'msh-native', 'adb-bridge', 'darwin-simctl'])
     .optional(),
+  systemImageId: z.string().optional(),
+  customSystemImgPath: z.string().optional(),
   firmwarePath: z.string().optional(),
+  kernelPath: z.string().optional(),
+  dtbPath: z.string().optional(),
+  initrdPath: z.string().optional(),
+  qemuBinary: z.string().optional(),
+  qemuMachine: z.string().optional(),
+  dockerImage: z.string().optional(),
   adbSerial: z.string().optional(),
   remoteDarwinHost: z.string().optional(),
   remoteDarwinUser: z.string().optional(),
+  remoteDarwinUdid: z.string().optional(),
   hingeAngle: z.number().min(0).max(180).optional(),
 });
 
 export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerContext {
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
-  const store = new ContainerStore(options.dataDir, {
-    seedDefaults: options.seedDefaults,
-    enableTelemetryTicker: options.enableTelemetryTicker,
-  });
+  const wssEvents = new WebSocketServer({ noServer: true });
+  const wssVnc = new WebSocketServer({ noServer: true });
+
+  const avdHome = path.join(options.dataDir, 'avd');
+  const firmwareDir = path.join(options.dataDir, 'firmware');
+  fs.mkdirSync(avdHome, { recursive: true });
+  fs.mkdirSync(firmwareDir, { recursive: true });
+
+  const store = new ContainerStore(options.dataDir, { seedDefaults: options.seedDefaults });
   const orchestrator = new RuntimeOrchestrator();
+
+  // Route WebSocket upgrades cleanly between /ws (events) and /ws/vnc/:id (raw RFB VNC proxy)
+  server.on('upgrade', (req, socket, head) => {
+    const urlPath = req.url || '';
+    if (urlPath.startsWith('/ws/vnc/')) {
+      wssVnc.handleUpgrade(req, socket, head, (ws) => {
+        wssVnc.emit('connection', ws, req);
+      });
+    } else if (urlPath === '/ws' || urlPath.startsWith('/ws?')) {
+      wssEvents.handleUpgrade(req, socket, head, (ws) => {
+        wssEvents.emit('connection', ws, req);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  attachVncWebSocketProxy(wssVnc, (containerId) => {
+    const c = store.get(containerId);
+    if (!c) return null;
+    if (c.activeVncPort) {
+      return { host: c.runtime.remoteVncHost || '127.0.0.1', port: c.activeVncPort };
+    }
+    return null;
+  });
 
   let cachedHost: HostCapabilities | null = null;
   let hostCheckedAt = 0;
 
   async function getHost(forceRefresh = false): Promise<HostCapabilities> {
-    if (!forceRefresh && cachedHost && Date.now() - hostCheckedAt < 15_000) {
+    if (!forceRefresh && cachedHost && Date.now() - hostCheckedAt < 10_000) {
       return cachedHost;
     }
-    cachedHost = await detectHostCapabilities();
+    cachedHost = await detectHostCapabilities(avdHome);
     hostCheckedAt = Date.now();
     return cachedHost;
   }
 
   function broadcast(payload: unknown): void {
     const raw = JSON.stringify(payload);
-    for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(raw);
-      }
+    for (const client of wssEvents.clients) {
+      if (client.readyState === WebSocket.OPEN) client.send(raw);
     }
   }
 
   store.on('container:changed', (container) => broadcast({ type: 'container:changed', container }));
   store.on('container:deleted', (info) => broadcast({ type: 'container:deleted', ...info }));
   store.on('log', (payload) => broadcast({ type: 'log', ...payload }));
-  store.on('telemetry', (payload) => broadcast({ type: 'telemetry', ...payload }));
+  store.on('job:changed', (job) => broadcast({ type: 'job:changed', job }));
 
-  wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'hello', containers: store.list(), timestamp: Date.now() }));
+  wssEvents.on('connection', (ws) => {
+    ws.send(JSON.stringify({ type: 'hello', containers: store.list(), jobs: store.listJobs(), timestamp: Date.now() }));
   });
 
   app.use(cors());
   app.use(express.json({ limit: '10mb' }));
 
-  // ---- Health & Host Capabilities ----
+  // ---- Health & Host Diagnostics ----
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      service: 'OmniMony Control Plane',
-      version: '1.0.0',
+      mode: 'real-os-only',
+      service: 'OmniMony Real Mobile OS Runtime',
+      version: '2.0.0',
       containers: store.list().length,
       running: store.list().filter((c) => c.stage === 'running').length,
       uptimeSec: Math.round(process.uptime()),
@@ -109,33 +150,151 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
     res.json(host);
   });
 
-  // ---- Multi-OS Catalog ----
   app.get('/api/catalog', (_req, res) => {
     res.json({
       families: Object.values(OS_FAMILIES),
       profiles: SYSTEM_PROFILES,
+      huaweiOffers: HUAWEI_HARMONYOS_OFFERS,
+    });
+  });
+
+  // ---- Real Engine & Firmware Provisioners ----
+  app.get('/api/provision/jobs', (_req, res) => {
+    res.json({ jobs: store.listJobs() });
+  });
+
+  app.post('/api/provision/android-sdk', async (req, res) => {
+    const host = await getHost(true);
+    const sdk = host.androidSdk;
+    if (!sdk.sdkRoot || !sdk.sdkmanagerPath) {
+      res.status(400).json({ error: 'Android SDK cmdline-tools (sdkmanager) not found on host.' });
+      return;
+    }
+    const packages: string[] = Array.isArray(req.body?.packages) && req.body.packages.length > 0
+      ? req.body.packages.map(String)
+      : ['emulator', 'system-images;android-35;google_apis;x86_64'];
+
+    const job = store.createJob('android-emulator', `Install Android SDK packages: ${packages.join(', ')}`);
+    res.status(202).json({ job });
+
+    void runSdkManagerInstall({
+      sdkmanagerPath: sdk.sdkmanagerPath,
+      sdkRoot: sdk.sdkRoot,
+      packages,
+      onProgress: (pct, line) => {
+        store.updateJob(job.id, { progress: pct >= 0 ? pct : job.progress, message: line.slice(0, 140) }, line);
+      },
+    }).then(async (result) => {
+      cachedHost = null;
+      store.updateJob(
+        job.id,
+        {
+          status: result.ok ? 'completed' : 'failed',
+          progress: result.ok ? 100 : job.progress,
+          message: result.ok ? 'Android SDK Emulator & System Image installed and ready to boot!' : `sdkmanager exited with code ${result.exitCode}`,
+          finishedAt: new Date().toISOString(),
+        }
+      );
+    });
+  });
+
+  app.post('/api/provision/huawei-firmware', (req, res) => {
+    const offerId = String(req.body?.offerId || 'pura70-7.0.0.107');
+    const offer = HUAWEI_HARMONYOS_OFFERS.find((o) => o.id === offerId);
+    if (!offer) {
+      res.status(404).json({ error: `Unknown Huawei offer: ${offerId}` });
+      return;
+    }
+    const destPath = path.join(firmwareDir, `${offer.id}.zip`);
+    const job = store.createJob('huawei-harmonyos', `Download ${offer.name} (${(offer.sizeBytes / 1e9).toFixed(2)} GB)`);
+    res.status(202).json({ job, destPath });
+
+    void downloadHuaweiFirmware({
+      url: offer.url,
+      destPath,
+      onProgress: (down, total, pct) => {
+        const msg = `${(down / 1e6).toFixed(1)} MB / ${(total / 1e6).toFixed(1)} MB (${pct}%)`;
+        store.updateJob(job.id, { progress: pct, message: msg });
+      },
+    })
+      .then((info) => {
+        store.updateJob(
+          job.id,
+          {
+            status: 'completed',
+            progress: 100,
+            outputPath: info.path,
+            message: `Downloaded to ${info.path}`,
+            finishedAt: new Date().toISOString(),
+          },
+          `Saved ${info.path} (${info.sizeBytes} bytes)`
+        );
+      })
+      .catch((err) => {
+        store.updateJob(
+          job.id,
+          {
+            status: 'failed',
+            message: String(err),
+            finishedAt: new Date().toISOString(),
+          },
+          String(err)
+        );
+      });
+  });
+
+  app.post('/api/provision/docker-redroid', async (req, res) => {
+    const host = await getHost(true);
+    if (!host.virtualization.dockerDaemonRunning) {
+      res.status(400).json({ error: 'Docker daemon is not running on this host.' });
+      return;
+    }
+    const image = String(req.body?.image || 'redroid/redroid:15.0.0-latest');
+    const job = store.createJob('docker-redroid-pull', `Docker pull ${image}`);
+    res.status(202).json({ job });
+
+    const proc = spawn(host.tools['docker']?.path || 'docker', ['pull', image], { windowsHide: true });
+    proc.stdout?.on('data', (c: Buffer) => {
+      const line = c.toString('utf8').trim();
+      if (line) store.updateJob(job.id, { message: line.slice(0, 140) }, line);
+    });
+    proc.stderr?.on('data', (c: Buffer) => {
+      const line = c.toString('utf8').trim();
+      if (line) store.updateJob(job.id, { message: line.slice(0, 140) }, line);
+    });
+    proc.on('close', (code) => {
+      store.updateJob(job.id, {
+        status: code === 0 ? 'completed' : 'failed',
+        progress: code === 0 ? 100 : 0,
+        message: code === 0 ? `Pulled ${image} successfully` : `docker pull failed (exit ${code})`,
+        finishedAt: new Date().toISOString(),
+      });
     });
   });
 
   // ---- Containers CRUD ----
-  app.get('/api/containers', (_req, res) => {
+  app.get('/api/containers', async (_req, res) => {
+    const host = await getHost();
     const items = store.list().map((c) => ({
       ...c,
       geometry: resolveFoldGeometry(getProfileById(c.profileId), c.hardware.hingeAngle),
+      launchPlan: orchestrator.buildLaunchPlan(c, host, avdHome),
     }));
     res.json({ containers: items });
   });
 
-  app.post('/api/containers', (req, res) => {
+  app.post('/api/containers', async (req, res) => {
     const parsed = createContainerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid container payload', details: parsed.error.flatten() });
       return;
     }
     const rec = store.create(parsed.data);
+    const host = await getHost();
     res.status(201).json({
       container: rec,
       geometry: resolveFoldGeometry(getProfileById(rec.profileId), rec.hardware.hingeAngle),
+      launchPlan: orchestrator.buildLaunchPlan(rec, host, avdHome),
     });
   });
 
@@ -149,12 +308,12 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
     res.json({
       container: c,
       geometry: resolveFoldGeometry(getProfileById(c.profileId), c.hardware.hingeAngle),
-      launchPlan: orchestrator.buildLaunchPlan(c, host),
+      launchPlan: orchestrator.buildLaunchPlan(c, host, avdHome),
     });
   });
 
   app.delete('/api/containers/:id', (req, res) => {
-    orchestrator.stopExternal(req.params.id);
+    orchestrator.stopReal(req.params.id);
     const ok = store.delete(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Container not found' });
@@ -163,71 +322,164 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
     res.json({ deleted: true });
   });
 
-  app.post('/api/containers/:id/clone', (req, res) => {
-    const cloned = store.clone(req.params.id, typeof req.body?.name === 'string' ? req.body.name : undefined);
-    if (!cloned) {
-      res.status(404).json({ error: 'Container not found' });
-      return;
-    }
-    res.status(201).json({ container: cloned });
-  });
-
-  // ---- Lifecycle ----
+  // ---- Real Lifecycle (Boot / Stop) ----
   app.post('/api/containers/:id/start', async (req, res) => {
     const c = store.get(req.params.id);
     if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
-    const host = await getHost();
-    const { startedExternal, plan } = orchestrator.startExternalIfReady(c, host, (entry) => {
-      store.appendLog(c.id, entry.level, entry.source, entry.tag, entry.message);
+    const host = await getHost(true);
+    store.setState(c.id, { stage: 'booting', statusMessage: `Starting real ${c.runtime.backend}...`, lastError: null });
+
+    const result = await orchestrator.startReal(c, host, avdHome, {
+      onLog: (entry) => store.appendLog(c.id, entry.level, entry.source, entry.tag, entry.message),
+      onRunning: (upd) => {
+        store.setState(c.id, {
+          stage: 'running',
+          pid: upd.pid,
+          displayTransport: upd.displayTransport,
+          activeAdbSerial: upd.activeAdbSerial,
+          activeVncPort: upd.activeVncPort,
+          statusMessage: upd.statusMessage,
+          lastError: null,
+        });
+      },
+      onExited: (code, errorMsg) => {
+        store.setState(c.id, {
+          stage: errorMsg ? 'error' : 'stopped',
+          pid: null,
+          displayTransport: 'none',
+          activeAdbSerial: null,
+          activeVncPort: null,
+          statusMessage: errorMsg || `Stopped (exit ${code ?? 0})`,
+          lastError: errorMsg || null,
+        });
+      },
     });
-    const updated = store.startBootSequence(c.id, plan.reason, Boolean(options.fastBoot));
-    res.json({ container: updated, startedExternal, launchPlan: plan });
+
+    if (!result.ok) {
+      const updated = store.setState(c.id, {
+        stage: 'error',
+        pid: null,
+        displayTransport: 'none',
+        activeAdbSerial: null,
+        activeVncPort: null,
+        statusMessage: result.message,
+        lastError: result.error || result.message,
+      });
+      res.status(400).json({ error: result.error || result.message, container: updated, launchPlan: result.plan });
+      return;
+    }
+
+    const cur = store.get(c.id)!;
+    if (cur.stage === 'booting') {
+      store.setState(c.id, {
+        pid: result.pid,
+        displayTransport: result.displayTransport,
+        activeAdbSerial: result.activeAdbSerial,
+        activeVncPort: result.activeVncPort,
+        statusMessage: result.message,
+      });
+    }
+    res.json({ container: store.get(c.id), launchPlan: result.plan });
   });
 
-  app.post('/api/containers/:id/stop', (req, res) => {
-    orchestrator.stopExternal(req.params.id);
-    const updated = store.stop(req.params.id);
-    if (!updated) {
+  app.post('/api/containers/:id/stop', async (req, res) => {
+    const c = store.get(req.params.id);
+    if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
+    const host = await getHost();
+    orchestrator.stopReal(c.id, host.tools['docker']?.path || 'docker');
+    const updated = store.setState(c.id, {
+      stage: 'stopped',
+      pid: null,
+      displayTransport: 'none',
+      activeAdbSerial: null,
+      activeVncPort: null,
+      statusMessage: 'Stopped',
+      lastError: null,
+    });
     res.json({ container: updated });
   });
 
-  app.post('/api/containers/:id/restart', async (req, res) => {
-    orchestrator.stopExternal(req.params.id);
-    store.stop(req.params.id);
-    const updated = store.startBootSequence(req.params.id, 'Rebooting container...', Boolean(options.fastBoot));
-    if (!updated) {
+  // ---- Real Live Display Streaming (MJPEG + PNG Frame) ----
+  app.get('/api/containers/:id/stream.mjpeg', async (req, res) => {
+    const c = store.get(req.params.id);
+    if (!c) {
+      res.status(404).end('Container not found');
+      return;
+    }
+    const host = await getHost();
+    if (c.displayTransport === 'adb-mjpeg' && c.activeAdbSerial) {
+      const adbBin = host.tools['adb']?.path || host.androidSdk.adbPath || 'adb';
+      await streamRealFrames(res, () => captureAdbPngFrame(adbBin, c.activeAdbSerial!), 180);
+      return;
+    }
+    if (c.displayTransport === 'simctl-mjpeg') {
+      const isLocalMac = host.platform === 'darwin' && Boolean(host.tools['xcrun']?.available);
+      await streamRealFrames(
+        res,
+        () =>
+          captureSimctlPngFrame({
+            isLocalMac,
+            sshPath: host.tools['ssh']?.path,
+            remoteHost: c.runtime.remoteDarwinHost,
+            remoteUser: c.runtime.remoteDarwinUser,
+            udid: c.runtime.remoteDarwinUdid,
+          }),
+        350
+      );
+      return;
+    }
+    res.status(409).end('No active real MJPEG display stream for this container');
+  });
+
+  app.get('/api/containers/:id/frame.png', async (req, res) => {
+    const c = store.get(req.params.id);
+    if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
-    res.json({ container: updated });
-  });
-
-  app.post('/api/containers/:id/recovery', (req, res) => {
-    orchestrator.stopExternal(req.params.id);
-    const updated = store.enterRecovery(req.params.id);
-    if (!updated) {
-      res.status(404).json({ error: 'Container not found' });
+    const host = await getHost();
+    let png: Buffer | null = null;
+    if (c.activeAdbSerial) {
+      const adbBin = host.tools['adb']?.path || host.androidSdk.adbPath || 'adb';
+      png = await captureAdbPngFrame(adbBin, c.activeAdbSerial);
+    } else if (c.displayTransport === 'simctl-mjpeg') {
+      const isLocalMac = host.platform === 'darwin' && Boolean(host.tools['xcrun']?.available);
+      png = await captureSimctlPngFrame({
+        isLocalMac,
+        sshPath: host.tools['ssh']?.path,
+        remoteHost: c.runtime.remoteDarwinHost,
+        remoteUser: c.runtime.remoteDarwinUser,
+        udid: c.runtime.remoteDarwinUdid,
+      });
+    }
+    if (!png) {
+      res.status(503).json({ error: 'Real display frame not ready yet' });
       return;
     }
-    res.json({ container: updated });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
   });
 
-  // ---- Hardware, Fold Hinge, Identity, Runtime, UI State ----
-  app.patch('/api/containers/:id/hardware', (req, res) => {
+  // ---- Real Hardware / Identity / Runtime / Input ----
+  app.patch('/api/containers/:id/hardware', async (req, res) => {
     const updated = store.updateHardware(req.params.id, req.body ?? {});
     if (!updated) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
+    const host = await getHost();
+    const hwApply = await orchestrator.applyRealHardware(updated, host, req.body ?? {});
     res.json({
       container: updated,
       geometry: resolveFoldGeometry(getProfileById(updated.profileId), updated.hardware.hingeAngle),
+      hardwareApply: hwApply,
     });
   });
 
@@ -247,93 +499,24 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
       return;
     }
     const host = await getHost();
-    res.json({ container: updated, launchPlan: orchestrator.buildLaunchPlan(updated, host) });
+    res.json({ container: updated, launchPlan: orchestrator.buildLaunchPlan(updated, host, avdHome) });
   });
 
-  app.patch('/api/containers/:id/ui', (req, res) => {
-    const updated = store.setUiState(req.params.id, req.body ?? {});
-    if (!updated) {
-      res.status(404).json({ error: 'Container not found' });
-      return;
-    }
-    res.json({ container: updated });
-  });
-
-  // ---- Input Injection & Multi-Device Sync Broadcast ----
   app.post('/api/containers/:id/input', async (req, res) => {
     const c = store.get(req.params.id);
     if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
-    const ev = req.body as InputEventPayload;
     const host = await getHost();
-    let forwardedAdb = false;
-    if (c.runtime.backend === 'adb-bridge' && host.tools['adb']?.available && c.runtime.adbSerial) {
-      forwardedAdb = await orchestrator.sendAdbInput(host.tools['adb'].path || 'adb', c.runtime.adbSerial, ev);
+    const result = await orchestrator.sendRealInput(c, host, req.body as InputEventPayload);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
     }
-
-    if (ev.type === 'home') {
-      store.setUiState(c.id, { activeAppId: null, controlCenterOpen: false });
-    } else if (ev.type === 'power') {
-      store.setUiState(c.id, { locked: !c.locked, controlCenterOpen: false });
-    } else if (ev.type === 'volume-up') {
-      store.updateHardware(c.id, { volume: Math.min(100, c.hardware.volume + 10) });
-    } else if (ev.type === 'volume-down') {
-      store.updateHardware(c.id, { volume: Math.max(0, c.hardware.volume - 10) });
-    } else if (ev.type === 'three-finger') {
-      store.setUiState(c.id, { controlCenterOpen: !c.controlCenterOpen });
-    }
-    store.appendLog(c.id, 'DEBUG', 'input', ev.type, `Input event ${ev.type}${ev.x != null ? ` (${Math.round(ev.x)},${Math.round(ev.y ?? 0)})` : ''}`);
-    res.json({ ok: true, forwardedAdb, container: store.get(c.id) });
+    res.json(result);
   });
 
-  app.post('/api/sync/input', async (req, res) => {
-    const { containerIds, event } = req.body as { containerIds?: string[]; event?: InputEventPayload };
-    if (!Array.isArray(containerIds) || !event) {
-      res.status(400).json({ error: 'containerIds[] and event are required' });
-      return;
-    }
-    const results: Array<{ id: string; ok: boolean }> = [];
-    for (const id of containerIds) {
-      const c = store.get(id);
-      if (!c) {
-        results.push({ id, ok: false });
-        continue;
-      }
-      if (event.type === 'home') store.setUiState(id, { activeAppId: null, controlCenterOpen: false });
-      else if (event.type === 'power') store.setUiState(id, { locked: !c.locked });
-      else if (event.type === 'volume-up') store.updateHardware(id, { volume: Math.min(100, c.hardware.volume + 10) });
-      else if (event.type === 'volume-down') store.updateHardware(id, { volume: Math.max(0, c.hardware.volume - 10) });
-      store.appendLog(id, 'DEBUG', 'sync-input', event.type, `Broadcast sync event: ${event.type}`);
-      results.push({ id, ok: true });
-    }
-    res.json({ results });
-  });
-
-  // ---- Real ADB Screenshot Stream ----
-  app.get('/api/containers/:id/adb-screen', async (req, res) => {
-    const c = store.get(req.params.id);
-    if (!c || !c.runtime.adbSerial) {
-      res.status(404).json({ error: 'ADB device not configured for container' });
-      return;
-    }
-    const host = await getHost();
-    if (!host.tools['adb']?.available) {
-      res.status(503).json({ error: 'ADB binary not available on host' });
-      return;
-    }
-    const png = await orchestrator.captureAdbScreenshot(host.tools['adb'].path || 'adb', c.runtime.adbSerial);
-    if (!png) {
-      res.status(502).json({ error: 'Failed to capture screen from ADB device' });
-      return;
-    }
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(png);
-  });
-
-  // ---- Apple Xcode Foldable Profile Export ----
   app.get('/api/containers/:id/darwin-profile', (req, res) => {
     const c = store.get(req.params.id);
     if (!c) {
@@ -346,17 +529,15 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
     res.send(profile.content);
   });
 
-  // ---- Shell, Logs, Virtual FS ----
+  // ---- Real Guest Shell & Logs ----
   app.post('/api/containers/:id/shell', async (req, res) => {
     const c = store.get(req.params.id);
     if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
-    const cmd = String(req.body?.command ?? '');
     const host = await getHost();
-    const result = await orchestrator.executeShell(c, host, cmd);
-    store.appendLog(c.id, 'DEBUG', 'shell', 'exec', `$ ${cmd}`);
+    const result = await orchestrator.executeRealShell(c, host, String(req.body?.command ?? ''));
     res.json(result);
   });
 
@@ -366,129 +547,43 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
       res.status(404).json({ error: 'Container not found' });
       return;
     }
-    const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 200));
-    res.json({ logs: store.getLogs(c.id, limit) });
+    res.json({ logs: store.getLogs(c.id, Number(req.query.limit) || 250) });
   });
 
-  app.post('/api/containers/:id/files', (req, res) => {
-    const filePath = String(req.body?.path ?? '');
-    const content = String(req.body?.content ?? '');
-    if (!filePath) {
-      res.status(400).json({ error: 'path is required' });
-      return;
-    }
-    const entry = store.upsertVirtualFile(req.params.id, filePath, content);
-    if (!entry) {
-      res.status(400).json({ error: 'Container not found or invalid path' });
-      return;
-    }
-    res.status(201).json({ file: entry });
-  });
-
-  app.delete('/api/containers/:id/files', (req, res) => {
-    const filePath = String(req.query.path ?? '');
-    const ok = store.deleteVirtualFile(req.params.id, filePath);
-    if (!ok) {
-      res.status(404).json({ error: 'File not found' });
-      return;
-    }
-    res.json({ deleted: true });
-  });
-
-  // ---- Snapshots & Portable Bundle Export/Import ----
-  app.post('/api/containers/:id/snapshots', (req, res) => {
-    const snap = store.createSnapshot(
-      req.params.id,
-      String(req.body?.name ?? ''),
-      String(req.body?.note ?? '')
-    );
-    if (!snap) {
-      res.status(404).json({ error: 'Container not found' });
-      return;
-    }
-    res.status(201).json({ snapshot: snap });
-  });
-
-  app.post('/api/containers/:id/snapshots/:snapId/restore', (req, res) => {
-    const updated = store.restoreSnapshot(req.params.id, req.params.snapId);
-    if (!updated) {
-      res.status(404).json({ error: 'Container or snapshot not found' });
-      return;
-    }
-    res.json({ container: updated });
-  });
-
-  app.delete('/api/containers/:id/snapshots/:snapId', (req, res) => {
-    const ok = store.deleteSnapshot(req.params.id, req.params.snapId);
-    if (!ok) {
-      res.status(404).json({ error: 'Snapshot not found' });
-      return;
-    }
-    res.json({ deleted: true });
-  });
-
-  app.get('/api/containers/:id/export', (req, res) => {
-    const bundle = store.exportBundle(req.params.id);
-    if (!bundle) {
-      res.status(404).json({ error: 'Container not found' });
-      return;
-    }
-    res.json(bundle);
-  });
-
-  app.post('/api/containers/import', (req, res) => {
-    const created = store.importBundle(req.body);
-    if (!created) {
-      res.status(400).json({ error: 'Invalid omnimony.bundle.v1 payload' });
-      return;
-    }
-    res.status(201).json({ container: created });
-  });
-
-  // ---- Apps & Universal Package / Firmware Inspection ----
+  // ---- Real Package & Firmware Inspection + Real App Install ----
   app.post('/api/packages/inspect', upload.single('file'), (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'Upload a .hap, .hsp, .apk, .xapk, or .ipa file in field "file".' });
       return;
     }
-    const result = inspectPackageBuffer(req.file.originalname, req.file.buffer);
-    res.json({ inspection: result });
+    res.json({ inspection: inspectPackageBuffer(req.file.originalname, req.file.buffer) });
   });
 
-  app.post('/api/containers/:id/apps/install', upload.single('file'), (req, res) => {
+  app.post('/api/containers/:id/apps/install', upload.single('file'), async (req, res) => {
     const c = store.get(String(req.params.id));
     if (!c) {
       res.status(404).json({ error: 'Container not found' });
       return;
     }
     if (!req.file) {
-      res.status(400).json({ error: 'Package file is required' });
+      res.status(400).json({ error: 'Package file required' });
       return;
     }
     const inspection = inspectPackageBuffer(req.file.originalname, req.file.buffer);
-    const appRec = store.installInspectedPackage(c.id, inspection);
-    res.status(201).json({ inspection, app: appRec, container: store.get(c.id) });
-  });
-
-  app.delete('/api/containers/:id/apps/:appId', (req, res) => {
-    const ok = store.uninstallApp(req.params.id, req.params.appId);
-    if (!ok) {
-      res.status(400).json({ error: 'Cannot uninstall system app or app not found' });
-      return;
-    }
-    res.json({ deleted: true, container: store.get(req.params.id) });
+    const host = await getHost();
+    const install = await orchestrator.installRealPackage(c, host, req.file.originalname, req.file.buffer);
+    res.status(install.ok ? 200 : 400).json({ inspection, install });
   });
 
   app.post('/api/firmware/inspect', upload.single('file'), (req, res) => {
     if (!req.file) {
-      res.status(400).json({ error: 'Upload a firmware header/archive in field "file".' });
+      res.status(400).json({ error: 'Upload a firmware file in field "file".' });
       return;
     }
-    const result = inspectFirmwareBuffer(req.file.originalname, req.file.buffer);
-    res.json({ inspection: result });
+    res.json({ inspection: inspectFirmwareBuffer(req.file.originalname, req.file.buffer) });
   });
 
-  // ---- Serve Built Web Studio in Production / Desktop / Docker ----
+  // ---- Serve Built Web Studio ----
   if (options.webDistDir && fs.existsSync(options.webDistDir)) {
     app.use(express.static(options.webDistDir));
     app.get(/^(?!\/api|\/ws).*/, (_req, res) => {
@@ -499,14 +594,16 @@ export function createOmniMonyServer(options: CreateAppOptions): OmniMonyServerC
   return {
     app,
     server,
-    wss,
+    wssEvents,
+    wssVnc,
     store,
     orchestrator,
     close: async () => {
-      store.dispose();
-      for (const c of store.list()) orchestrator.stopExternal(c.id);
-      for (const client of wss.clients) client.close();
-      wss.close();
+      for (const c of store.list()) orchestrator.stopReal(c.id);
+      for (const client of wssEvents.clients) client.close();
+      for (const client of wssVnc.clients) client.close();
+      wssEvents.close();
+      wssVnc.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

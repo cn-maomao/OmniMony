@@ -6,17 +6,16 @@ interface Props {
   open: boolean;
   families: OsFamilyMeta[];
   profiles: SystemProfile[];
-  t: (key: string) => string;
   onClose: () => void;
   onCreate: (payload: { name: string; profileId: string; backend: BackendId; hingeAngle: number }) => Promise<void>;
 }
 
-export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles, t, onClose, onCreate }) => {
+export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles, onClose, onCreate }) => {
   const [selectedFamily, setSelectedFamily] = useState<OsFamilyId | 'all'>('all');
   const [foldablesOnly, setFoldablesOnly] = useState(false);
-  const [selectedProfileId, setSelectedProfileId] = useState(profiles[0]?.id ?? 'huawei-pura70-pro-plus');
+  const [selectedProfileId, setSelectedProfileId] = useState(profiles[0]?.id ?? 'google-pixel9-pro-aosp');
   const [name, setName] = useState('');
-  const [backend, setBackend] = useState<BackendId>('sandbox');
+  const [backend, setBackend] = useState<BackendId>('android-avd');
   const [submitting, setSubmitting] = useState(false);
 
   if (!open) return null;
@@ -30,12 +29,19 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
   const activeProfile = profiles.find((p) => p.id === selectedProfileId) ?? filtered[0] ?? profiles[0];
   const activeFamily = families.find((f) => f.id === activeProfile?.family);
 
+  const selectProfile = (p: SystemProfile) => {
+    setSelectedProfileId(p.id);
+    setName(p.name);
+    const fm = families.find((f) => f.id === p.family);
+    if (fm) setBackend(fm.defaultBackend);
+  };
+
   const submit = async () => {
     if (!activeProfile) return;
     setSubmitting(true);
     try {
       await onCreate({
-        name: name.trim() || `${activeProfile.name} (${activeFamily?.name ?? activeProfile.family})`,
+        name: name.trim() || activeProfile.name,
         profileId: activeProfile.id,
         backend,
         hingeAngle: 180,
@@ -52,9 +58,9 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
       <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-950 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div>
-            <h2 className="text-base font-bold text-white">{t('createModalTitle')}</h2>
+            <h2 className="text-base font-bold text-white">新建真实手机系统实例</h2>
             <p className="text-xs text-slate-400">
-              HarmonyOS · HyperOS · OriginOS · ColorOS · OxygenOS · One UI · MagicOS · AOSP · Apple iOS &amp; iOS Fold
+              全部基于真实运行引擎（Android WHPX/KVM · QEMU RFB · Docker Redroid · Droidmony msh · ADB · macOS simctl）
             </p>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
@@ -62,38 +68,29 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
           </button>
         </div>
 
-        {/* Brand Filter Chips */}
         <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/50 px-5 py-2.5 text-xs">
           <button
             onClick={() => setSelectedFamily('all')}
-            className={`rounded-full px-3 py-1 font-medium ${selectedFamily === 'all' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+            className={`rounded-full px-3 py-1 font-medium ${selectedFamily === 'all' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}
           >
-            {t('allBrands')} ({profiles.length})
+            全部 ({profiles.length})
           </button>
           {families.map((f) => (
             <button
               key={f.id}
               onClick={() => setSelectedFamily(f.id)}
-              className={`rounded-full px-3 py-1 font-medium transition ${
-                selectedFamily === f.id ? 'text-white shadow' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-              }`}
+              className={`rounded-full px-3 py-1 font-medium ${selectedFamily === f.id ? 'text-white' : 'bg-slate-800 text-slate-300'}`}
               style={selectedFamily === f.id ? { backgroundColor: f.accentColor } : undefined}
             >
               {f.vendor} {f.name}
             </button>
           ))}
           <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 text-purple-300">
-            <input
-              type="checkbox"
-              checked={foldablesOnly}
-              onChange={(e) => setFoldablesOnly(e.target.checked)}
-              className="accent-purple-500"
-            />
-            {t('foldablesOnly')}
+            <input type="checkbox" checked={foldablesOnly} onChange={(e) => setFoldablesOnly(e.target.checked)} className="accent-purple-500" />
+            仅看折叠屏
           </label>
         </div>
 
-        {/* Profile Grid */}
         <div className="grid flex-1 grid-cols-1 gap-3 overflow-y-auto p-5 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((p) => {
             const fm = families.find((f) => f.id === p.family);
@@ -101,21 +98,13 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
             return (
               <button
                 key={p.id}
-                onClick={() => {
-                  setSelectedProfileId(p.id);
-                  setName(p.name);
-                }}
+                onClick={() => selectProfile(p)}
                 className={`flex flex-col rounded-xl border p-3.5 text-left transition ${
-                  selected
-                    ? 'border-indigo-400 bg-indigo-500/15 ring-1 ring-indigo-400/50'
-                    : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900'
+                  selected ? 'border-indigo-400 bg-indigo-500/15 ring-1 ring-indigo-400/50' : 'border-slate-800 bg-slate-900/60 hover:border-slate-700'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <span
-                    className="rounded-md px-2 py-0.5 text-[10px] font-bold text-white"
-                    style={{ backgroundColor: fm?.accentColor ?? '#6366f1' }}
-                  >
+                  <span className="rounded-md px-2 py-0.5 text-[10px] font-bold text-white" style={{ backgroundColor: fm?.accentColor ?? '#6366f1' }}>
                     {fm?.vendor} {fm?.name}
                   </span>
                   {selected && <Check size={15} className="text-indigo-300" />}
@@ -135,12 +124,9 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
           })}
         </div>
 
-        {/* Footer Configuration */}
         {activeProfile && activeFamily && (
           <div className="border-t border-slate-800 bg-slate-900/80 px-5 py-3.5 space-y-2.5">
-            <div className="text-[11px] text-slate-300">
-              <span className="font-semibold text-indigo-300">{activeFamily.name}:</span> {activeFamily.notes.zh}
-            </div>
+            <div className="text-[11px] text-slate-300">{activeFamily.realBootGuide.zh}</div>
             <div className="flex flex-wrap items-center gap-3">
               <input
                 value={name}
@@ -153,25 +139,15 @@ export const CreateContainerModal: React.FC<Props> = ({ open, families, profiles
                 onChange={(e) => setBackend(e.target.value as BackendId)}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
               >
-                <option value="sandbox">sandbox (Interactive Zero-Dep Runtime)</option>
-                {activeFamily.supportedBackends
-                  .filter((b) => b !== 'sandbox')
-                  .map((b) => (
-                    <option key={b} value={b}>{b}</option>
-                  ))}
+                {activeFamily.supportedBackends.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
               </select>
-              <button
-                onClick={onClose}
-                className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
-              >
-                {t('cancel')}
+              <button onClick={onClose} className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800">
+                取消
               </button>
-              <button
-                disabled={submitting}
-                onClick={submit}
-                className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {t('createBtn')}
+              <button disabled={submitting} onClick={submit} className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-500">
+                创建真实设备
               </button>
             </div>
           </div>

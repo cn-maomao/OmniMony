@@ -1,130 +1,132 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { WebSocket } from 'ws';
 import { createOmniMonyServer } from '../src/app.js';
+import { getProfileById } from '../src/catalog/systems.js';
+import { createOrUpdateRealAvd } from '../src/provisioner/androidProvisioner.js';
+import { parseHarmonyUpdateBinParts, validateHuaweiFirmwareUrl } from '../src/provisioner/huaweiFirmware.js';
 
-test('Full REST API lifecycle: create, boot, fold hinge, shell, snapshots, clone, export/import, Apple plist', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnimony-test-'));
-  const ctx = createOmniMonyServer({
-    dataDir: tmpDir,
-    seedDefaults: false,
-    fastBoot: true,
-    enableTelemetryTicker: false,
-  });
+test('Real Android Foldable AVD config.ini generator emits authentic hinge sensor & cover display hardware keys', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'omnimony-avd-'));
+  try {
+    const foldProfile = getProfileById('oppo-find-n5');
+    const out = createOrUpdateRealAvd({
+      avdHome: tmp,
+      sdkRoot: tmp,
+      avdName: 'find_n5_test',
+      systemImageId: 'system-images;android-35;google_apis;x86_64',
+      profile: foldProfile,
+      memoryMb: 4096,
+      cpuCores: 4,
+    });
+    const cfg = fs.readFileSync(out.configIniPath, 'utf8');
+    assert.ok(cfg.includes('hw.sensor.hinge=yes'));
+    assert.ok(cfg.includes('hw.sensor.hinge.ranges=0-180'));
+    assert.ok(cfg.includes(`hw.displayRegion.0.1.width=${foldProfile.display.coverWidth}`));
+    assert.ok(cfg.includes('image.sysdir.1=system-images/android-35/google_apis/x86_64/'));
+    assert.ok(fs.existsSync(out.avdIniPath));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
+test('Huawei HarmonyOS firmware validator enforces Huawei CDN hosts and parses update.bin TLV partition table', () => {
+  assert.throws(() => validateHuaweiFirmwareUrl('https://evil.example.com/update.zip'));
+  assert.ok(
+    validateHuaweiFirmwareUrl('https://update.dbankcdn.com/download/data/pub_13/test.zip').startsWith('https://update.dbankcdn.com/')
+  );
+
+  // Build synthetic update.bin TLV tag 0x0008 with 1 partition entry (87 bytes)
+  const head = Buffer.alloc(128);
+  head.writeUInt16LE(0x0008, 0);
+  head.writeUInt16LE(87, 2);
+  head.write('system', 4, 'ascii');
+  head.writeBigInt64LE(1048576n, 4 + 39);
+  head.fill(0xab, 4 + 55, 4 + 87);
+  const parts = parseHarmonyUpdateBinParts(head, 2000000);
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].name, 'system');
+  assert.equal(parts[0].size, 1048576);
+  assert.equal(parts[0].offset, 2000000 - 1048576);
+});
+
+test('Real-OS API strictly rejects unprovisioned starts (no fake boot), exports Apple Fold plist, and proxies live RFB VNC over WebSocket', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnimony-real-api-'));
+  const ctx = createOmniMonyServer({ dataDir: tmpDir, seedDefaults: false });
   await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const addr = ctx.server.address();
   assert.ok(addr && typeof addr === 'object');
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+  // Spin up an ephemeral TCP server mimicking a QEMU VNC RFB 3.8 banner
+  const vncServer = net.createServer((sock) => {
+    sock.write('RFB 003.008\n');
+    sock.on('data', (d) => sock.write(d));
+  });
+  await new Promise<void>((resolve) => vncServer.listen(0, '127.0.0.1', resolve));
+  const vncAddr = vncServer.address();
+  assert.ok(vncAddr && typeof vncAddr === 'object');
+
   try {
-    // 1. Health & Catalog
     const health = await (await fetch(`${baseUrl}/api/health`)).json();
     assert.equal(health.status, 'ok');
+    assert.equal(health.mode, 'real-os-only');
 
-    const catalog = await (await fetch(`${baseUrl}/api/catalog`)).json();
-    assert.ok(catalog.families.length >= 10);
-    assert.ok(catalog.profiles.some((p: any) => p.id === 'apple-iphone-fold'));
-    assert.ok(catalog.profiles.some((p: any) => p.id === 'xiaomi-mix-fold4'));
-    assert.ok(catalog.profiles.some((p: any) => p.id === 'vivo-x-fold3-pro'));
-    assert.ok(catalog.profiles.some((p: any) => p.id === 'oppo-find-n5'));
-
-    // 2. Create Apple iPhone Fold container
+    // Create Apple iPhone Fold container
     const createRes = await fetch(`${baseUrl}/api/containers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        name: 'Test iPhone Fold',
+        name: 'Real iPhone Fold',
         profileId: 'apple-iphone-fold',
-        backend: 'darwin-bridge',
-        hingeAngle: 180,
+        backend: 'darwin-simctl',
       }),
     });
     assert.equal(createRes.status, 201);
     const { container } = await createRes.json();
-    assert.equal(container.family, 'ios-fold');
 
-    // 3. Boot container and wait briefly for fastBoot milestones
-    await fetch(`${baseUrl}/api/containers/${container.id}/start`, { method: 'POST' });
-    await new Promise((r) => setTimeout(r, 150));
-    const detail = await (await fetch(`${baseUrl}/api/containers/${container.id}`)).json();
-    assert.equal(detail.container.stage, 'running');
-    assert.ok(detail.launchPlan.generatedProfile.content.includes('supportsFoldContinuity'));
+    // Verify starting without a real macOS host fails honestly (HTTP 400), never fakes running
+    if (process.platform !== 'darwin') {
+      const startRes = await fetch(`${baseUrl}/api/containers/${container.id}/start`, { method: 'POST' });
+      assert.equal(startRes.status, 400);
+      const startBody = await startRes.json();
+      assert.ok(startBody.error.includes('macOS'));
+    }
 
-    // 4. Download Apple Xcode Foldable Profile plist
-    const plistRes = await fetch(`${baseUrl}/api/containers/${container.id}/darwin-profile`);
-    assert.equal(plistRes.status, 200);
-    const plistText = await plistRes.text();
-    assert.ok(plistText.includes('com.omnimony.CoreSimulator.DeviceType.apple-iphone-fold'));
-
-    // 5. Fold hinge to 105° Flex Tabletop & run foldctl shell
-    const hwRes = await (
-      await fetch(`${baseUrl}/api/containers/${container.id}/hardware`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hingeAngle: 105 }),
-      })
-    ).json();
-    assert.equal(hwRes.geometry.posture, 'tabletop-flex');
-
+    // Verify shell rejects when no real guest is booted (never returns fake uname)
     const shellRes = await (
       await fetch(`${baseUrl}/api/containers/${container.id}/shell`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: 'foldctl status' }),
+        body: JSON.stringify({ command: 'uname -a' }),
       })
     ).json();
-    assert.equal(shellRes.exitCode, 0);
-    assert.ok(shellRes.stdout.includes('tabletop-flex'));
+    assert.equal(shellRes.exitCode, 1);
+    assert.ok(shellRes.stderr.includes('No live guest shell session active'));
 
-    // 6. Save Snapshot, mutate hinge to 0°, then Restore Snapshot
-    const snapRes = await (
-      await fetch(`${baseUrl}/api/containers/${container.id}/snapshots`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Flex Checkpoint' }),
-      })
-    ).json();
-    assert.ok(snapRes.snapshot.id);
+    // Verify Apple Fold Xcode CoreSimulator plist export
+    const plistText = await (await fetch(`${baseUrl}/api/containers/${container.id}/darwin-profile`)).text();
+    assert.ok(plistText.includes('supportsFoldContinuity'));
+    assert.ok(plistText.includes('com.omnimony.CoreSimulator.DeviceType.apple-iphone-fold'));
 
-    await fetch(`${baseUrl}/api/containers/${container.id}/hardware`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hingeAngle: 0 }),
+    // Verify real RFB/VNC WebSocket binary proxy forwards raw TCP bytes cleanly
+    ctx.store.setState(container.id, { activeVncPort: vncAddr.port, displayTransport: 'vnc-rfb', stage: 'running' });
+    const received = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/vnc/${container.id}`);
+      ws.on('message', (data) => {
+        const text = Buffer.from(data as Buffer).toString('utf8');
+        ws.close();
+        resolve(text);
+      });
+      ws.on('error', reject);
     });
-
-    const restored = await (
-      await fetch(`${baseUrl}/api/containers/${container.id}/snapshots/${snapRes.snapshot.id}/restore`, {
-        method: 'POST',
-      })
-    ).json();
-    assert.equal(restored.container.hardware.hingeAngle, 105);
-
-    // 7. Clone & Bundle Export/Import
-    const cloned = await (
-      await fetch(`${baseUrl}/api/containers/${container.id}/clone`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Cloned Fold' }),
-      })
-    ).json();
-    assert.notEqual(cloned.container.id, container.id);
-    assert.notEqual(cloned.container.identity.serial, container.identity.serial);
-
-    const exported = await (await fetch(`${baseUrl}/api/containers/${container.id}/export`)).json();
-    assert.equal(exported.schema, 'omnimony.bundle.v1');
-
-    const imported = await (
-      await fetch(`${baseUrl}/api/containers/import`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(exported),
-      })
-    ).json();
-    assert.equal(imported.container.profileId, 'apple-iphone-fold');
+    assert.equal(received, 'RFB 003.008\n');
   } finally {
+    await new Promise<void>((resolve) => vncServer.close(() => resolve()));
     await ctx.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -10,16 +10,17 @@ export type OsFamilyId =
   | 'ios'
   | 'ios-fold';
 
-export type ExecutionTier = 'native-runtime' | 'vm-container' | 'bridge-sandbox';
+export type ExecutionTier = 'native-runtime' | 'vm-container' | 'bridge-external';
 export type FormFactor = 'phone' | 'foldable-book' | 'trifold' | 'tablet' | 'desktop';
 export type BackendId =
-  | 'sandbox'
+  | 'android-avd'
+  | 'qemu-system'
+  | 'docker-redroid'
   | 'msh-native'
-  | 'qemu-kvm'
-  | 'qemu-whpx'
-  | 'linux-container'
   | 'adb-bridge'
-  | 'darwin-bridge';
+  | 'darwin-simctl';
+
+export type DisplayTransport = 'none' | 'adb-mjpeg' | 'vnc-rfb' | 'simctl-mjpeg';
 
 export type FoldPosture =
   | 'flat'
@@ -32,15 +33,7 @@ export type FoldPosture =
   | 'trifold-dual'
   | 'trifold-triple';
 
-export type ContainerStage =
-  | 'stopped'
-  | 'preparing'
-  | 'booting'
-  | 'running'
-  | 'sleeping'
-  | 'recovery'
-  | 'stopping'
-  | 'error';
+export type ContainerStage = 'stopped' | 'provisioning' | 'booting' | 'running' | 'error';
 
 export interface DisplaySpec {
   width: number;
@@ -79,7 +72,7 @@ export interface OsFamilyMeta {
   tier: ExecutionTier;
   kernelFamily: string;
   uiFramework: string;
-  notes: { zh: string; en: string };
+  realBootGuide: { zh: string; en: string };
 }
 
 export interface SystemProfile {
@@ -96,7 +89,18 @@ export interface SystemProfile {
   ramGb: number;
   soc: string;
   defaultProps: Record<string, string>;
-  bootMilestones: string[];
+  recommendedSystemImage?: string;
+  huaweiOfferId?: string;
+}
+
+export interface HuaweiFirmwareOffer {
+  id: string;
+  name: string;
+  version: string;
+  kind: 'phone' | 'pc';
+  model: string;
+  url: string;
+  sizeBytes: number;
 }
 
 export interface DeviceIdentity {
@@ -115,67 +119,73 @@ export interface HardwareState {
   batteryLevel: number;
   charging: boolean;
   wifiConnected: boolean;
-  wifiSsid: string;
-  cellularType: '5G+' | '5G' | 'LTE' | 'OFF';
-  signalBars: number;
   airplaneMode: boolean;
   brightness: number;
   volume: number;
   rotation: 0 | 90 | 180 | 270;
-  darkMode: boolean;
   hingeAngle: number;
   gpsLat: number;
   gpsLng: number;
   gpsLabel: string;
-  cameraEnabled: boolean;
-  micEnabled: boolean;
-  hdrEnabled: boolean;
-  glassLevel: 0 | 1 | 2;
-  showCreaseGuide: boolean;
 }
 
-export interface TelemetrySample {
-  timestamp: number;
-  fps: number;
-  cpuPercent: number;
-  memoryMb: number;
-  memoryTotalMb: number;
-  tempC: number;
-  gpuPercent: number;
-  processCount: number;
+export interface BackendRuntimeConfig {
+  backend: BackendId;
+  avdName?: string;
+  systemImageId?: string;
+  customSystemImgPath?: string;
+  emulatorPort?: number;
+  qemuBinary?: string;
+  qemuMachine?: string;
+  firmwarePath?: string;
+  kernelPath?: string;
+  dtbPath?: string;
+  initrdPath?: string;
+  vncPort?: number;
+  extraQemuArgs?: string;
+  dockerImage?: string;
+  dockerContainerName?: string;
+  redroidAdbPort?: number;
+  adbSerial?: string;
+  remoteDarwinHost?: string;
+  remoteDarwinUser?: string;
+  remoteDarwinUdid?: string;
+  remoteVncHost?: string;
+  remoteVncPort?: number;
+  memoryMb?: number;
+  cpuCores?: number;
 }
 
-export interface InstalledApp {
+export interface BackendLaunchPlan {
+  backend: BackendId;
+  executable: string;
+  args: string[];
+  env: Record<string, string>;
+  readyToBoot: boolean;
+  missingRequirements: string[];
+  summary: string;
+  generatedProfile?: { fileName: string; content: string };
+}
+
+export interface ContainerRecord {
   id: string;
   name: string;
-  packageName: string;
-  version: string;
-  format: 'hap' | 'hsp' | 'apk' | 'xapk' | 'ipa' | 'builtin';
-  icon: string;
-  color: string;
-  category: 'system' | 'productivity' | 'media' | 'utility' | 'continuity';
-  system: boolean;
-  signed: boolean;
-  sizeBytes: number;
-  installedAt: string;
-}
-
-export interface SnapshotRecord {
-  id: string;
-  name: string;
-  note: string;
-  createdAt: string;
+  profileId: string;
+  family: OsFamilyId;
   stage: ContainerStage;
-  hingeAngle: number;
-  appCount: number;
-}
-
-export interface VirtualFsEntry {
-  path: string;
-  kind: 'dir' | 'file';
-  size: number;
-  modifiedAt: string;
-  content?: string;
+  statusMessage: string;
+  lastError: string | null;
+  pid: number | null;
+  displayTransport: DisplayTransport;
+  activeAdbSerial: string | null;
+  activeVncPort: number | null;
+  createdAt: string;
+  updatedAt: string;
+  identity: DeviceIdentity;
+  hardware: HardwareState;
+  runtime: BackendRuntimeConfig;
+  geometry?: ActiveDisplayGeometry;
+  launchPlan?: BackendLaunchPlan;
 }
 
 export interface LogEntry {
@@ -187,56 +197,27 @@ export interface LogEntry {
   message: string;
 }
 
-export interface BackendRuntimeConfig {
-  backend: BackendId;
-  firmwarePath?: string;
-  kernelPath?: string;
-  initrdPath?: string;
-  adbSerial?: string;
-  remoteDarwinHost?: string;
-  remoteDarwinUser?: string;
-  remoteDarwinUdid?: string;
-  vncPort?: number;
-  memoryMb?: number;
-  cpuCores?: number;
-}
-
-export interface ContainerRecord {
+export interface ProvisionJob {
   id: string;
-  name: string;
-  profileId: string;
-  family: OsFamilyId;
-  baseContainerId: string | null;
-  stage: ContainerStage;
-  bootProgress: number;
-  bootMilestone: string;
-  lastError: string | null;
-  createdAt: string;
-  updatedAt: string;
-  uptimeSec: number;
-  identity: DeviceIdentity;
-  hardware: HardwareState;
-  runtime: BackendRuntimeConfig;
-  apps: InstalledApp[];
-  activeAppId: string | null;
-  secondaryAppId: string | null;
-  locked: boolean;
-  controlCenterOpen: boolean;
-  snapshots: SnapshotRecord[];
-  files: VirtualFsEntry[];
-  telemetry: TelemetrySample;
-  telemetryHistory: TelemetrySample[];
-  geometry?: ActiveDisplayGeometry;
+  kind: 'android-emulator' | 'android-sysimage' | 'huawei-harmonyos' | 'docker-redroid-pull';
+  label: string;
+  status: 'running' | 'completed' | 'failed';
+  progress: number;
+  message: string;
+  outputPath?: string;
+  startedAt: string;
+  finishedAt?: string;
+  logs: string[];
 }
 
-export interface BackendLaunchPlan {
-  backend: BackendId;
-  executable: string;
-  args: string[];
-  env: Record<string, string>;
-  canExecuteDirectly: boolean;
-  reason: string;
-  generatedProfile?: { fileName: string; content: string };
+export interface AndroidSdkStatus {
+  sdkRoot: string | null;
+  adbPath: string | null;
+  emulatorPath: string | null;
+  sdkmanagerPath: string | null;
+  avdmanagerPath: string | null;
+  installedSystemImages: string[];
+  existingAvds: string[];
 }
 
 export interface HostCapabilities {
@@ -251,10 +232,12 @@ export interface HostCapabilities {
   freeMemoryGb: number;
   virtualization: {
     kvmAvailable: boolean;
-    whpxLikely: boolean;
+    hypervisorPresent: boolean;
     wslAvailable: boolean;
     arm64NativeMsh: boolean;
+    dockerDaemonRunning: boolean;
   };
+  androidSdk: AndroidSdkStatus;
   tools: Record<string, { name: string; available: boolean; path?: string; version?: string }>;
   adbDevices: Array<{ serial: string; state: string; model?: string; product?: string; device?: string }>;
   recommendedBackends: BackendId[];
